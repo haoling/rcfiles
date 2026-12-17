@@ -2,9 +2,11 @@
 # ssh-ca-sign.sh — step を使わずに step-ca から SSH ユーザー証明書をもらう (macOS / Linux)
 #
 # 使い方:
-#   ./ssh-ca-sign.sh <公開鍵ファイル.pub> [出力する証明書ファイル]
+#   ./ssh-ca-sign.sh [-f] <公開鍵ファイル.pub> [出力する証明書ファイル]
 #   例) ./ssh-ca-sign.sh ~/.ssh/mac-se.pub
 #       → ~/.ssh/mac-se-cert.pub ができる
+#   証明書がすでにあり、同じ鍵のもので有効期限内なら何もせず終了する。
+#   -f を付けると期限内でも再発行する。
 #
 # 必要なもの: curl, openssl, ssh-keygen (macOS 標準), JSON 処理は jq があれば jq、無ければ osascript
 set -euo pipefail
@@ -18,7 +20,9 @@ ROOT_FP="f6370d96bcc0abf8357e8f703eb539c752229a9a90066e585d1fa34aae1d3892"
 PRINCIPAL="haoling"
 # ==============
 
-PUBKEY="${1:?usage: $0 <public key .pub> [output cert file]}"
+FORCE=0
+if [ "${1:-}" = "-f" ]; then FORCE=1; shift; fi
+PUBKEY="${1:?usage: $0 [-f] <public key .pub> [output cert file]}"
 [ -r "$PUBKEY" ] || { echo "公開鍵が読めません: $PUBKEY" >&2; exit 1; }
 # 秘密鍵を渡されたら、隣にある .pub を使う
 if head -n 1 "$PUBKEY" | grep -q -- '-----BEGIN'; then
@@ -41,6 +45,26 @@ case "$(awk '{print $1; exit}' "$PUBKEY")" in
   *) echo "OpenSSH 形式の公開鍵ではありません: $PUBKEY" >&2; exit 1 ;;
 esac
 OUT="${2:-${PUBKEY%.pub}-cert.pub}"
+
+# --- 0. 既存の証明書が同じ鍵のもので有効期限内なら終了 ---
+if [ "$FORCE" -eq 0 ] && [ -s "$OUT" ]; then
+  cert_info="$(ssh-keygen -L -f "$OUT" 2>/dev/null || true)"
+  cert_fp="$(printf '%s\n' "$cert_info" | awk '/^[[:space:]]*Public key:/{print $NF; exit}')"
+  key_fp="$(ssh-keygen -l -f "$PUBKEY" 2>/dev/null | awk '{print $2}')"
+  valid="$(printf '%s\n' "$cert_info" | sed -n 's/^[[:space:]]*Valid:[[:space:]]*//p' | head -n 1)"
+  if [ -n "$cert_fp" ] && [ "$cert_fp" = "$key_fp" ] && [ -n "$valid" ]; then
+    # ssh-keygen -L はローカル時刻の YYYY-MM-DDTHH:MM:SS 形式なので文字列比較で判定できる
+    now="$(date +%Y-%m-%dT%H:%M:%S)"
+    v_from="$(printf '%s' "$valid" | sed -n 's/^from \([^ ]*\) .*/\1/p')"
+    v_to="$(printf '%s' "$valid" | sed -n 's/.* to \([^ ]*\)$/\1/p')"
+    if [ "$valid" = "forever" ] || { [ -n "$v_from" ] && [ -n "$v_to" ] \
+         && [[ ! "$now" < "$v_from" ]] && { [ "$v_to" = "forever" ] || [[ "$now" < "$v_to" ]]; }; }; then
+      echo "有効な証明書がすでにあります: $OUT ($valid)"
+      echo "再発行する場合は -f を付けてください。"
+      exit 0
+    fi
+  fi
+fi
 
 json_get() { # json_get <json> <key>
   if command -v jq >/dev/null 2>&1; then

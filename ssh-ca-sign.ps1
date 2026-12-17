@@ -1,13 +1,16 @@
 # ssh-ca-sign.ps1 — step を使わずに step-ca から SSH ユーザー証明書をもらう (Windows)
 #
 # 使い方:
-#   .\ssh-ca-sign.ps1 -PublicKey $env:USERPROFILE\.ssh\card.pub [-OutFile <証明書ファイル>]
+#   .\ssh-ca-sign.ps1 -PublicKey $env:USERPROFILE\.ssh\card.pub [-OutFile <証明書ファイル>] [-Force]
 #   → 既定では card-cert.pub が同じフォルダにできる
+#   証明書がすでにあり、同じ鍵のもので有効期限内なら何もせず終了する。
+#   -Force を付けると期限内でも再発行する。
 #
 # 必要なもの: curl.exe, ssh-keygen.exe (Windows 10/11 標準), PowerShell 5.1 以上
 param(
   [Parameter(Mandatory = $true)][string]$PublicKey,
-  [string]$OutFile
+  [string]$OutFile,
+  [switch]$Force
 )
 $ErrorActionPreference = 'Stop'
 
@@ -38,6 +41,35 @@ if (((Get-Content $PublicKey -Raw).Trim() -split '\s+')[0] -notmatch '^(ssh-|ecd
   throw "OpenSSH 形式の公開鍵ではありません: $PublicKey"
 }
 if (-not $OutFile) { $OutFile = ($PublicKey -replace '\.pub$', '') + '-cert.pub' }
+
+# --- 0. 既存の証明書が同じ鍵のもので有効期限内なら終了 ---
+if (-not $Force -and (Test-Path $OutFile) -and (Get-Item $OutFile).Length -gt 0) {
+  $certInfo = & ssh-keygen.exe -L -f $OutFile 2>$null
+  $keyFp    = ((& ssh-keygen.exe -l -f $PublicKey 2>$null) -split '\s+')[1]
+  $certFp   = $null; $valid = $null
+  foreach ($line in $certInfo) {
+    if (-not $certFp -and $line -match '^\s*Public key:.*\s(\S+)$') { $certFp = $Matches[1] }
+    if (-not $valid  -and $line -match '^\s*Valid:\s*(.+)$')         { $valid  = $Matches[1].Trim() }
+  }
+  if ($certFp -and $keyFp -and $certFp -eq $keyFp -and $valid) {
+    $ok = $false
+    if ($valid -eq 'forever') {
+      $ok = $true
+    } elseif ($valid -match '^from (\S+) to (\S+)$') {
+      # ssh-keygen -L はローカル時刻の yyyy-MM-ddTHH:mm:ss 形式で出す
+      $fmt  = "yyyy-MM-dd'T'HH:mm:ss"
+      $inv  = [Globalization.CultureInfo]::InvariantCulture
+      $now  = Get-Date
+      $from = [datetime]::ParseExact($Matches[1], $fmt, $inv)
+      $ok   = ($now -ge $from) -and (($Matches[2] -eq 'forever') -or ($now -lt [datetime]::ParseExact($Matches[2], $fmt, $inv)))
+    }
+    if ($ok) {
+      Write-Host "有効な証明書がすでにあります: $OutFile ($valid)"
+      Write-Host '再発行する場合は -Force を付けてください。'
+      exit 0
+    }
+  }
+}
 
 # --- 1. CA のルート証明書(初回のみ取得して、フィンガープリントで検証) ---
 if (-not (Test-Path $CaRoot)) {
